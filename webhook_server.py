@@ -1,0 +1,404 @@
+# ============================================================
+# CloudDrive2 Webhook 接收服务 —— 定向刷新飞牛影视媒体库
+#
+# 原理：
+#   CD2 的 webhook（会员功能）会把网盘文件变更（create/delete/rename）
+#   以 POST JSON 推送到本服务。本服务收到后：
+#     1. 按「监控范围」过滤（只处理影视库目录的事件）
+#     2. 把 CD2 云端路径映射到飞牛影视的媒体库
+#     3. 调用「定向刷新」接口 mdb/scan/{guid}，只刷对应媒体库/目录，
+#        不做全局 scanall（避免整库遍历、触发网盘风控）
+#
+# 鉴权：自动登录 + 自动续期（token 失效自动重登）
+#
+# 已破解的签名机制（来自飞牛影视前端 JS，无需再配置）：
+#   secret_string = NDzZTVxnRKP8Z0jXg1VAMonaG8akvh
+#   api_key       = 16CCEB3D-AB42-077D-36A1-F355324E4237
+#   哈希          = MD5
+#
+# 运行：python3 webhook_server.py
+#   （飞牛自带 python3，仅用标准库，无需 pip 装任何东西）
+# ============================================================
+
+import hashlib
+import json
+import random
+import ssl
+import threading
+import time
+import urllib.request
+import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlencode
+
+import os as _os
+
+# ==================== 配置区（按需修改） ====================
+LISTEN_PORT = int(_os.environ.get("LISTEN_PORT", "8090"))
+
+# ---- 飞牛影视地址 ----
+FNOS_IP = _os.environ.get("FNOS_IP", "")          # 飞牛影视域名或 IP（如 192.168.1.100 或 nas.example.com）
+FNOS_PORT = _os.environ.get("FNOS_PORT", "5667")  # 飞牛影视服务端口
+FNOS_SCHEME = _os.environ.get("FNOS_SCHEME", "https")  # http 或 https
+
+# ---- 自动登录凭据（必填） ----
+FNOS_USERNAME = _os.environ.get("FNOS_USERNAME", "")  # 飞牛影视登录账号
+FNOS_PASSWORD = _os.environ.get("FNOS_PASSWORD", "")  # 飞牛影视登录密码
+
+# ---- 手动 token（可选兜底；留空则自动登录） ----
+MANUAL_TOKEN = _os.environ.get("MANUAL_TOKEN", "")
+
+# 去抖时间（秒）
+DEBOUNCE_SEC = int(_os.environ.get("DEBOUNCE_SEC", "30"))
+
+# 日志级别
+VERBOSE = _os.environ.get("VERBOSE", "true").lower() in ("true", "1", "yes")
+
+# ---- 媒体库映射（重要！） ----
+# 格式：每项包含三个字段
+#   prefix：CD2 webhook 推送的「云端路径」前缀（在 CD2 网页里看到的网盘路径，如 /115/电影）
+#   guid：  飞牛影视媒体库的 ID（见 README「如何获取媒体库 guid」）
+#   dir：   该媒体库在飞牛上的「本地路径」（飞牛影视媒体库设置里登记的目录，如 /vol1/1000/电影）
+#
+# 添加/修改媒体库：直接改下面列表；也可通过环境变量 MDB_MAP（JSON 数组）覆盖。
+# 说明：prefix 和 dir 层级必须对应（dir 是 prefix 对应的飞牛本地路径），
+#       定向刷新时会用 dir 替换 prefix，得到精确到文件夹的本地路径。
+DEFAULT_MDB_MAP = [
+    # {"prefix": "/你的网盘/电影", "guid": "你的电影库ID", "dir": "/vol1/1000/电影"},
+    # {"prefix": "/你的网盘/电视剧", "guid": "你的电视剧库ID", "dir": "/vol1/1000/电视剧"},
+]
+
+def _load_mdb_map():
+    raw = _os.environ.get("MDB_MAP", "")
+    if raw:
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            print("[警告] MDB_MAP 环境变量不是合法 JSON，回退到默认值")
+    return DEFAULT_MDB_MAP
+
+MDB_MAP = _load_mdb_map()
+# ============================================================
+
+# 签名密钥（飞牛影视前端写死的公共常量，所有飞牛用户通用，非个人隐私）
+# 用于生成 API 请求的 authx 签名头，无需修改。
+SECRET_STRING = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh"
+API_KEY = "16CCEB3D-AB42-077D-36A1-F355324E4237"
+
+BASE_URL = f"{FNOS_SCHEME}://{FNOS_IP}:{FNOS_PORT}"
+LOGIN_PATH = "/v/api/v1/login"
+MDB_LIST_PATH = "/v/api/v1/mdb/list"
+TASK_STOP_PATH = "/v/api/v1/task/stop"
+
+_SSL_CTX = ssl._create_unverified_context()
+_log_lock = threading.Lock()
+
+
+def log(msg):
+    if not VERBOSE:
+        return
+    with _log_lock:
+        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def md5(s: str) -> str:
+    return hashlib.md5(s.encode("utf-8")).hexdigest()
+
+
+def normalize_path(p: str) -> str:
+    """归一化路径：去首尾空格、去尾斜杠"""
+    return p.strip().rstrip("/")
+
+
+def match_mdb(path: str):
+    """把 CD2 云端路径匹配到媒体库映射，返回命中的映射项（最长前缀优先）"""
+    p = normalize_path(path)
+    best = None
+    for item in MDB_MAP:
+        prefix = normalize_path(item.get("prefix", ""))
+        if not prefix:
+            continue
+        if p == prefix or p.startswith(prefix + "/"):
+            if best is None or len(prefix) > len(normalize_path(best.get("prefix", ""))):
+                best = item
+    return best
+
+
+def cloud_to_local(cloud_path: str, item: dict):
+    """把 CD2 云端路径精确映射成飞牛本地路径。
+
+    原理：item 里同时有 prefix（云端）和 dir（本地），
+    把 cloud_path 中的 prefix 部分替换成 dir，得到精确的本地路径。
+    例：云端 /你的网盘/电影/某片
+        → 本地 /vol1/1000/电影/某片
+    """
+    prefix = normalize_path(item.get("prefix", ""))
+    local_dir = normalize_path(item.get("dir", ""))
+    p = normalize_path(cloud_path)
+    if not prefix or not local_dir:
+        return local_dir
+    if p == prefix:
+        return local_dir
+    if p.startswith(prefix + "/"):
+        suffix = p[len(prefix):]  # 形如 /港台电影/xxx
+        return local_dir + suffix
+    return local_dir
+
+
+class FnosClient:
+    """飞牛影视客户端：登录、cse 签名、token 自动续期、定向刷新"""
+
+    def __init__(self):
+        self.token = MANUAL_TOKEN.strip() if MANUAL_TOKEN else None
+        self._lock = threading.Lock()
+
+    def _cse_sign(self, method: str, path: str, params=None, data=None) -> str:
+        is_get = method.upper() == "GET"
+        if is_get and params:
+            serialized = urlencode(sorted(params.items())).replace("+", "%20")
+            body_hash = md5(serialized)
+        else:
+            body_hash = md5(json.dumps(data) if data is not None else "")
+        nonce = str(random.randint(100000, 999999))
+        timestamp = str(int(time.time() * 1000))
+        string_to_sign = "_".join([SECRET_STRING, path, nonce, timestamp, body_hash, API_KEY])
+        sign = md5(string_to_sign)
+        return f"nonce={nonce}&timestamp={timestamp}&sign={sign}"
+
+    def _request(self, method: str, path: str, params=None, data=None):
+        url = BASE_URL + path
+        if params:
+            url += "?" + urlencode(params)
+        authx = self._cse_sign(method, path, params, data)
+        headers = {"Content-Type": "application/json", "authx": authx}
+        if self.token:
+            headers["Authorization"] = self.token
+        body = json.dumps(data).encode("utf-8") if data is not None else b""
+        req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=30, context=_SSL_CTX) as resp:
+                raw = resp.read().decode("utf-8", "ignore")
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            try:
+                return json.loads(e.read().decode("utf-8", "ignore"))
+            except Exception:
+                return {"http_error": e.code}
+        except Exception as e:
+            log(f"请求 {path} 失败：{e}")
+            return None
+
+    def login(self) -> bool:
+        with self._lock:
+            log(f"正在登录飞牛影视（{FNOS_USERNAME}）...")
+            resp = self._request("POST", LOGIN_PATH, data={
+                "username": FNOS_USERNAME,
+                "password": FNOS_PASSWORD,
+                "app_name": "trimemedia-web",
+            })
+            data = (resp or {}).get("data") or {}
+            token = data.get("token") or data.get("access_token") or (resp or {}).get("token")
+            if token:
+                self.token = token
+                log("登录成功 ✅")
+                return True
+            log(f"登录失败 ❌：{resp}")
+            return False
+
+    def _ensure_login(self) -> bool:
+        if self.token:
+            return True
+        return self.login()
+
+    def stop_task(self, guid: str) -> bool:
+        """停止指定媒体库正在跑的刮削任务（处理 code=-14 重复任务）"""
+        resp = self._request("POST", TASK_STOP_PATH, data={"guid": guid, "type": "TaskItemScrap"})
+        return bool(resp and resp.get("code") == 0)
+
+    def scan_mdb(self, guid: str, dir_list=None, retry=True) -> bool:
+        """定向刷新指定媒体库（可带 dir_list 只刷指定目录）"""
+        path = f"/v/api/v1/mdb/scan/{guid}"
+        data = {"dir_list": dir_list} if dir_list else {}
+        resp = self._request("POST", path, data=data)
+        if resp is None:
+            return False
+        code = resp.get("code")
+        if code == 0:
+            return True
+        if code == -14:
+            # 有重复任务：先停旧任务，再重发一次
+            log("检测到重复刮削任务，尝试停止旧任务后重发...")
+            if self.stop_task(guid):
+                resp = self._request("POST", path, data=data)
+                return bool(resp and resp.get("code") == 0)
+            return False
+        if code == -2:
+            # token 失效，重新登录后重试
+            log("token 失效，尝试重新登录...")
+            if self.login() and retry:
+                return self.scan_mdb(guid, dir_list, retry=False)
+        log(f"定向刷新返回非成功码：{resp}")
+        return False
+
+
+_client = None
+_client_lock = threading.Lock()
+
+
+def get_client() -> FnosClient:
+    global _client
+    if _client is None:
+        with _client_lock:
+            if _client is None:
+                _client = FnosClient()
+                if not _client.token and FNOS_USERNAME and FNOS_PASSWORD:
+                    _client.login()
+    return _client
+
+
+class ScanDebouncer:
+    """去抖器：合并短时间内的多次变更，按媒体库分组触发定向刷新"""
+
+    def __init__(self, debounce_sec):
+        self.debounce_sec = debounce_sec
+        self._timer = None
+        self._lock = threading.Lock()
+        self._pending_guids = set()   # 待刷新的媒体库 guid 集合
+        self._pending_dirs = {}       # guid -> set(dir)
+
+    def bump(self, guid, dir_path=None):
+        with self._lock:
+            self._pending_guids.add(guid)
+            if dir_path:
+                self._pending_dirs.setdefault(guid, set()).add(dir_path)
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer = threading.Timer(self.debounce_sec, self._fire)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _fire(self):
+        with self._lock:
+            guids = list(self._pending_guids)
+            dirs = {g: list(self._pending_dirs.get(g, [])) for g in guids}
+            self._pending_guids.clear()
+            self._pending_dirs.clear()
+        for guid in guids:
+            dir_list = dirs.get(guid)
+            trigger_refresh(guid, dir_list if dir_list else None)
+
+
+def trigger_refresh(guid, dir_list=None):
+    if dir_list:
+        log(f"定向刷新媒体库 {guid}，目录：{dir_list}")
+    else:
+        log(f"定向刷新媒体库 {guid}")
+    client = get_client()
+    ok = client.scan_mdb(guid, dir_list)
+    log("刷新成功 ✅" if ok else "刷新失败 ❌")
+
+
+class WebhookHandler(BaseHTTPRequestHandler):
+    debouncer = None
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length else b""
+
+        # 立刻回 204，避免阻塞 CD2
+        self.send_response(204)
+        self.end_headers()
+
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except json.JSONDecodeError:
+            log(f"收到无法解析的 JSON：{raw[:200]}")
+            return
+
+        # 打印收到的原始推送内容（用于排查 CD2 推送格式）
+        log(f"[RAW] 收到推送 body={raw.decode('utf-8', 'ignore')[:2000]}")
+
+        data = payload.get("data", [])
+        # 容错：data 可能是数组，也可能被 CD2 渲染成其他结构
+        if not isinstance(data, list):
+            if isinstance(data, dict):
+                data = [data]
+            else:
+                data = []
+
+        events = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            action = str(item.get("action", "")).strip().lower()
+            is_dir = item.get("is_dir", False)
+            if isinstance(is_dir, str):
+                is_dir = is_dir.strip().lower() in ("true", "1", "yes")
+            src = item.get("source_file", "")
+            dst = item.get("destination_file", "")
+
+            if action not in ("create", "rename"):
+                continue
+            # 说明：create 和 rename 事件（无论文件还是目录）都要处理。
+            #   - create 目录 = 复制/移动整个文件夹进库（目录里有完整内容），需要刷新
+            #   - rename 目录 = 移动文件夹入库，需要刷新
+            #   - create/rename 文件 = 新增/移动单个文件，需要刷新
+            # delete 事件已在上面被 action 过滤忽略（删除不需要入库）。
+
+            target = dst if (action == "rename" and dst) else src
+            events.append((action, target, is_dir))
+
+        if not events:
+            log(f"无有效文件事件，忽略。原始 data={data}")
+            return
+
+        for action, target, is_dir in events:
+            # 匹配媒体库
+            m = match_mdb(target)
+            if m is None:
+                log(f"事件 [{action}] {target} 不在监控范围内，忽略")
+                continue
+            log(f"CD2 文件事件 [{action}] {target} → 媒体库 {m.get('name', m.get('guid'))}")
+            # 精确到文件夹：把云端路径映射成飞牛本地路径
+            #   - 目录事件：直接用目录本身
+            #   - 文件事件：取其父目录（dir_list 需要的是目录）
+            local_path = cloud_to_local(target, m)
+            if not is_dir:
+                local_path = local_path.rsplit("/", 1)[0] or local_path
+            log(f"  定向刷新目录：{local_path}")
+            WebhookHandler.debouncer.bump(m.get("guid"), local_path)
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *args):
+        pass
+
+
+def main():
+    WebhookHandler.debouncer = ScanDebouncer(DEBOUNCE_SEC)
+
+    if FNOS_USERNAME and FNOS_PASSWORD and not MANUAL_TOKEN:
+        get_client()
+    elif not MANUAL_TOKEN:
+        log("警告：既没填自动登录凭据，也没填 MANUAL_TOKEN")
+
+    log(f"已加载 {len(MDB_MAP)} 个媒体库映射：")
+    for m in MDB_MAP:
+        log(f"  {m.get('prefix')} → guid={m.get('guid')}")
+
+    server = HTTPServer(("0.0.0.0", LISTEN_PORT), WebhookHandler)
+    log(f"CD2 webhook 接收服务已启动，监听 0.0.0.0:{LISTEN_PORT}")
+    log(f"请把 CD2 的 base_url 配成 http://<本机IP>:{LISTEN_PORT}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("服务已停止")
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

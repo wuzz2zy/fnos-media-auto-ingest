@@ -1,0 +1,14 @@
+# Docker 构建忽略文件
+.git
+.gitignore
+*.md
+*.toml
+.env
+watch.sh
+get_token.py
+generate_webhook_toml.py
+docker-compose.yml
+Dockerfile
+.dockerignore
+webhook.log
+*.log

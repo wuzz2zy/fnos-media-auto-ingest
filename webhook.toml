@@ -1,0 +1,43 @@
+# 本文件由 generate_webhook_toml.py 根据 .env 自动生成，请勿手动编辑
+# 如需修改，请编辑 .env 里的 WEBHOOK_BASE_URL，然后重新运行：
+#   python3 generate_webhook_toml.py
+
+[global_params]
+base_url = "http://192.168.1.100:8090"
+enabled = true
+
+[global_params.default_headers]
+content-type = "application/json"
+user-agent = "clouddrive2/{version}"
+# authorization = "basic usernamepassword"   # 如需认证可打开
+
+# 文件系统监视器：文件变更时推送到这里
+[file_system_watcher]
+url = "{base_url}/file_notify"
+method = "POST"
+enabled = true
+
+# 推送体模板（保持默认即可，接收端会解析 data 数组）
+body = '''
+{
+  "device_name": "{device_name}",
+  "user_name": "{user_name}",
+  "version": "{version}",
+  "event_category": "{event_category}",
+  "event_name": "{event_name}",
+  "event_time": "{event_time}",
+  "send_time": "{send_time}",
+  "data": [
+    {
+      "action": "{action}",
+      "is_dir": "{is_dir}",
+      "source_file": "{source_file}",
+      "destination_file": "{destination_file}"
+    }
+  ]
+}
+'''
+
+# 如需额外的自定义请求头
+[file_system_watcher.headers]
+# additional_header = "value"

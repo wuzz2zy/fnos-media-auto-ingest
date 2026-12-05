@@ -1,0 +1,35 @@
+# ============================================================
+# 飞牛影视自动入库 —— Docker Compose 部署（Webhook 方案）
+#
+# 所有配置集中在同目录的 .env 文件里，这里用 ${变量} 引用。
+# 改配置只需编辑 .env，然后：
+#   python3 generate_webhook_toml.py && docker compose up -d --build
+#
+# 说明：
+#   - 用 host 网络，容器直接访问宿主机的飞牛影视
+#   - 账号密码通过环境变量传入，不写死在脚本里
+# ============================================================
+
+services:
+  fnos-webhook:
+    build: .
+    container_name: fnos-webhook
+    restart: unless-stopped
+    network_mode: host          # 直接使用宿主机网络，访问飞牛影视最省事
+    environment:
+      # ---- 飞牛影视地址 ----
+      FNOS_IP: "${FNOS_IP}"
+      FNOS_PORT: "${FNOS_PORT}"
+      FNOS_SCHEME: "${FNOS_SCHEME}"
+
+      # ---- 飞牛影视登录账号密码 ----
+      FNOS_USERNAME: "${FNOS_USERNAME}"
+      FNOS_PASSWORD: "${FNOS_PASSWORD}"
+
+      # ---- 本服务监听端口（CD2 的 base_url 要指向它） ----
+      LISTEN_PORT: "${LISTEN_PORT}"
+
+      # ---- 可选参数 ----
+      DEBOUNCE_SEC: "${DEBOUNCE_SEC}"
+      VERBOSE: "${VERBOSE}"
+      MDB_MAP: "${MDB_MAP}"

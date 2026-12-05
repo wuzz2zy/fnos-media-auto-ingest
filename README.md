@@ -64,7 +64,9 @@ WEBHOOK_BASE_URL=http://192.168.1.100:8090
 
 ### 3. 配置媒体库映射
 
-编辑 `webhook_server.py` 顶部的 `DEFAULT_MDB_MAP`，填入你的媒体库信息（如何获取见[获取媒体库 guid](#获取媒体库-guid)）。
+编辑 `webhook_server.py` 顶部的 `DEFAULT_MDB_MAP`（或 `.env` 的 `MDB_MAP`），填入媒体库的 `prefix`（云端路径）和 `dir`（飞牛本地路径）。**`guid` 不用填**，启动时自动匹配。
+
+不确定目录路径？先运行 `python3 list_libraries.py` 查看所有媒体库的目录。
 
 ### 4. 构建并启动
 
@@ -116,49 +118,44 @@ CD2 文件事件 [create] /你的网盘/电影/xxx → 媒体库 xxx
 
 ### 媒体库映射（DEFAULT_MDB_MAP）
 
-在 `webhook_server.py` 顶部，每个媒体库一项：
+在 `webhook_server.py` 顶部（或 `.env` 的 `MDB_MAP`），每个媒体库一项：
 
 ```python
 DEFAULT_MDB_MAP = [
-    {"prefix": "/你的网盘/电影",   "guid": "你的电影库ID",   "dir": "/vol1/1000/电影"},
-    {"prefix": "/你的网盘/电视剧", "guid": "你的电视剧库ID", "dir": "/vol1/1000/电视剧"},
+    {"prefix": "/你的网盘/电影",   "dir": "/vol1/1000/电影"},     # guid 可留空，自动匹配
+    {"prefix": "/你的网盘/电视剧", "dir": "/vol1/1000/电视剧"},
 ]
 ```
 
 字段说明：
 
-- **`prefix`**：CD2 webhook 推送的「云端路径」前缀。在 CD2 网页里看到的网盘路径，如 `/115/电影`
-- **`guid`**：飞牛影视媒体库的 ID（获取方法见下）
-- **`dir`**：该媒体库在飞牛上的「本地路径」，即飞牛影视媒体库设置里登记的目录
+- **`prefix`**（必填）：CD2 webhook 推送的「云端路径」前缀。在 CD2 网页里看到的网盘路径，如 `/115/电影`
+- **`dir`**（必填）：该媒体库在飞牛上的「本地路径」，即飞牛影视媒体库设置里登记的目录
+- **`guid`**（可留空）：飞牛影视媒体库 ID。**留空时服务启动会自动按 `dir` 匹配媒体库，无需手动查** 
 
 > **关键**：`prefix` 和 `dir` 的层级必须对应（`dir` 是 `prefix` 在飞牛本地对应的目录）。定向刷新时，服务会把云端路径里的 `prefix` 替换成 `dir`，得到精确到文件夹的本地路径。
 
-### 获取媒体库 guid
+### 获取媒体库 guid（可选，一般不用手动查）
 
-两种方法任选：
-
-**方法一：调用 API（推荐）**
-
-登录飞牛影视后，用下面的脚本查询所有媒体库的 guid 和目录：
+**`guid` 留空即可**，服务启动时会自动用 `dir` 匹配媒体库。如果你想查看有哪些媒体库、确认目录对不对，可以运行：
 
 ```bash
-python3 get_token.py   # 先确认账号密码能登录
+python3 list_libraries.py
 ```
 
-或直接用 `curl`（需先获取 token）调用：
+它会自动登录并列印所有媒体库的名称、guid、目录，还会生成可直接复制的 `MDB_MAP` 配置片段：
 
 ```
-GET /v/api/v1/mdb/list
+【电影】 类型=Movie
+  guid = xxxxx
+  目录: /vol1/1000/media/电影/
+  目录: /vol1/1000/CD2/CloudDrive/<你的网盘>/电影/
+...
+示例：
+  {"prefix": "<你的云端路径>", "dir": "/vol1/1000/CD2/CloudDrive/<你的网盘>/电影"}   # 电影
 ```
 
-返回每个媒体库的 `guid`、`name`、`dir_list`。
-
-**方法二：浏览器 F12**
-
-1. 登录飞牛影视网页
-2. 按 `F12` → Network 面板
-3. 打开任意媒体库页面，找到 `mdb/list` 或 `mdb/detail` 请求
-4. 在响应里找 `guid` 字段
+> 提示：`dir` 只填 CD2 挂载的那条目录（通常含 `CD2/CloudDrive`）。
 
 ### CD2 侧配置
 
@@ -230,6 +227,7 @@ nohup python3 webhook_server.py > webhook.log 2>&1 &
 | 文件 | 说明 |
 | --- | --- |
 | `webhook_server.py` | 核心服务：接收 CD2 webhook + 定向刷新飞牛影视 |
+| `list_libraries.py` | 工具：列印所有媒体库的名称/guid/目录，自动生成配置片段 |
 | `get_token.py` | 工具：验证账号密码、打印 token |
 | `generate_webhook_toml.py` | 工具：根据 `.env` 生成 CD2 的 `webhook.toml` |
 | `.env.example` | 配置模板（复制为 `.env` 后填写） |

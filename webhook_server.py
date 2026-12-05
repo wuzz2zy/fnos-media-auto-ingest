@@ -34,47 +34,73 @@ from urllib.parse import urlencode
 import os as _os
 
 # ==================== 配置区（按需修改） ====================
-LISTEN_PORT = int(_os.environ.get("LISTEN_PORT", "8090"))
+# 读取同目录 .env（宿主机直跑时用；Docker 部署时由 compose 注入环境变量，
+# 环境变量优先于 .env，所以两种部署方式都能用）。
+def _load_dotenv():
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    p = _os.path.join(here, ".env")
+    env = {}
+    if _os.path.exists(p):
+        with open(p, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                env[k.strip()] = v
+    return env
+
+_DOTENV = _load_dotenv()
+
+def cfg(key, default=""):
+    """优先环境变量，其次 .env，最后默认值"""
+    return _os.environ.get(key) or _DOTENV.get(key) or default
+
+LISTEN_PORT = int(cfg("LISTEN_PORT", "8090"))
 
 # ---- 飞牛影视地址 ----
-FNOS_IP = _os.environ.get("FNOS_IP", "")          # 飞牛影视域名或 IP（如 192.168.1.100 或 nas.example.com）
-FNOS_PORT = _os.environ.get("FNOS_PORT", "5667")  # 飞牛影视服务端口
-FNOS_SCHEME = _os.environ.get("FNOS_SCHEME", "https")  # http 或 https
+FNOS_IP = cfg("FNOS_IP", "")          # 飞牛影视域名或 IP（如 192.168.1.100 或 nas.example.com）
+FNOS_PORT = cfg("FNOS_PORT", "5667")  # 飞牛影视服务端口
+FNOS_SCHEME = cfg("FNOS_SCHEME", "https")  # http 或 https
 
 # ---- 自动登录凭据（必填） ----
-FNOS_USERNAME = _os.environ.get("FNOS_USERNAME", "")  # 飞牛影视登录账号
-FNOS_PASSWORD = _os.environ.get("FNOS_PASSWORD", "")  # 飞牛影视登录密码
+FNOS_USERNAME = cfg("FNOS_USERNAME", "")  # 飞牛影视登录账号
+FNOS_PASSWORD = cfg("FNOS_PASSWORD", "")  # 飞牛影视登录密码
 
 # ---- 手动 token（可选兜底；留空则自动登录） ----
-MANUAL_TOKEN = _os.environ.get("MANUAL_TOKEN", "")
+MANUAL_TOKEN = cfg("MANUAL_TOKEN", "")
 
 # 去抖时间（秒）
-DEBOUNCE_SEC = int(_os.environ.get("DEBOUNCE_SEC", "30"))
+DEBOUNCE_SEC = int(cfg("DEBOUNCE_SEC", "30"))
 
 # 日志级别
-VERBOSE = _os.environ.get("VERBOSE", "true").lower() in ("true", "1", "yes")
+VERBOSE = cfg("VERBOSE", "true").lower() in ("true", "1", "yes")
 
 # ---- 媒体库映射（重要！） ----
-# 格式：每项包含三个字段
-#   prefix：CD2 webhook 推送的「云端路径」前缀（在 CD2 网页里看到的网盘路径，如 /115/电影）
-#   guid：  飞牛影视媒体库的 ID（见 README「如何获取媒体库 guid」）
-#   dir：   该媒体库在飞牛上的「本地路径」（飞牛影视媒体库设置里登记的目录，如 /vol1/1000/电影）
+# 格式：每项包含
+#   prefix：（必填）CD2 webhook 推送的「云端路径」前缀（如 /115/电影）
+#   dir：   （必填）该媒体库在飞牛上的「本地路径」（飞牛影视媒体库设置里登记的目录）
+#   guid：  （可留空！）飞牛影视媒体库 ID。留空时启动会自动按 dir 匹配，
+#           无需手动查 guid。也可用 `python3 list_libraries.py` 查看所有库的 guid。
 #
-# 添加/修改媒体库：直接改下面列表；也可通过环境变量 MDB_MAP（JSON 数组）覆盖。
+# 添加/修改媒体库：直接改下面列表；也可通过 .env 的 MDB_MAP（JSON 数组）配置。
 # 说明：prefix 和 dir 层级必须对应（dir 是 prefix 对应的飞牛本地路径），
 #       定向刷新时会用 dir 替换 prefix，得到精确到文件夹的本地路径。
 DEFAULT_MDB_MAP = [
-    # {"prefix": "/你的网盘/电影", "guid": "你的电影库ID", "dir": "/vol1/1000/电影"},
-    # {"prefix": "/你的网盘/电视剧", "guid": "你的电视剧库ID", "dir": "/vol1/1000/电视剧"},
+    # {"prefix": "/你的网盘/电影",   "dir": "/vol1/1000/电影"},     # guid 留空，自动匹配
+    # {"prefix": "/你的网盘/电视剧", "dir": "/vol1/1000/电视剧"},
 ]
 
 def _load_mdb_map():
-    raw = _os.environ.get("MDB_MAP", "")
+    raw = cfg("MDB_MAP", "")
     if raw:
         try:
             return json.loads(raw)
         except json.JSONDecodeError:
-            print("[警告] MDB_MAP 环境变量不是合法 JSON，回退到默认值")
+            print("[警告] MDB_MAP 不是合法 JSON，回退到默认值")
     return DEFAULT_MDB_MAP
 
 MDB_MAP = _load_mdb_map()
@@ -378,6 +404,54 @@ class WebhookHandler(BaseHTTPRequestHandler):
         pass
 
 
+def resolve_mdb_guids():
+    """自动补全 MDB_MAP 里缺失的 guid。
+
+    原理：用每项的 dir（飞牛本地路径）去匹配飞牛影视 mdb/list 返回的 dir_list，
+    命中则自动填入该媒体库的 guid，无需手动查 guid。
+    """
+    need = [m for m in MDB_MAP if not m.get("guid")]
+    if not need:
+        return True
+    log(f"检测到 {len(need)} 个未填 guid 的媒体库映射，尝试自动匹配...")
+    client = get_client()
+    if not client.token:
+        log("⚠️ 未登录，无法自动匹配 guid，请手动填写")
+        return False
+    resp = client._request("GET", MDB_LIST_PATH)
+    libs = (resp or {}).get("data") or []
+    if not libs:
+        log(f"⚠️ 获取媒体库列表失败：{resp}，请手动填写 guid")
+        return False
+
+    def norm(p):
+        return (p or "").strip().rstrip("/")
+
+    for item in need:
+        target = norm(item.get("dir", ""))
+        if not target:
+            log(f"⚠️ 映射项缺少 dir，无法自动匹配：{item}")
+            continue
+        found = None
+        for lib in libs:
+            for d in lib.get("dir_list", []):
+                dn = norm(d)
+                if not dn:
+                    continue
+                # 相等，或互为包含（应对子目录/父目录关系）
+                if dn == target or dn.startswith(target + "/") or target.startswith(dn + "/"):
+                    found = lib
+                    break
+            if found:
+                break
+        if found:
+            item["guid"] = found.get("guid")
+            log(f"  ✅ {item.get('prefix')} → {found.get('name')} ({found.get('guid')})")
+        else:
+            log(f"  ⚠️ 无法匹配（dir={target}），请检查 dir 是否与飞牛媒体库目录一致")
+    return True
+
+
 def main():
     WebhookHandler.debouncer = ScanDebouncer(DEBOUNCE_SEC)
 
@@ -386,9 +460,12 @@ def main():
     elif not MANUAL_TOKEN:
         log("警告：既没填自动登录凭据，也没填 MANUAL_TOKEN")
 
+    # 启动时自动补全 MDB_MAP 里缺失的 guid（只填 prefix + dir 即可）
+    resolve_mdb_guids()
+
     log(f"已加载 {len(MDB_MAP)} 个媒体库映射：")
     for m in MDB_MAP:
-        log(f"  {m.get('prefix')} → guid={m.get('guid')}")
+        log(f"  {m.get('prefix')} → guid={m.get('guid') or '未填'}")
 
     server = HTTPServer(("0.0.0.0", LISTEN_PORT), WebhookHandler)
     log(f"CD2 webhook 接收服务已启动，监听 0.0.0.0:{LISTEN_PORT}")

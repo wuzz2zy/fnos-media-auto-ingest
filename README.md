@@ -39,6 +39,34 @@ webhook_server.py（本服务）
 
 ## 快速开始
 
+### 方式 A：直接用 Docker Hub 现成镜像（最简单，不用构建）
+
+镜像已发布到 Docker Hub，无需本地构建，直接 pull 即可：
+
+```bash
+docker pull wuzz2zy/fnos-media-auto-ingest:latest
+```
+
+然后在 `docker-compose.yml` 里把 `build: .` 换成 `image: wuzz2zy/fnos-media-auto-ingest:latest`：
+
+```yaml
+services:
+  fnos-webhook:
+    image: wuzz2zy/fnos-media-auto-ingest:latest   # 用现成镜像，不用 build
+    container_name: fnos-webhook
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      FNOS_IP: "${FNOS_IP}"
+      # ... 其余不变
+```
+
+> 镜像支持 `linux/amd64` 和 `linux/arm64`，飞牛常见机型都能用。
+
+### 方式 B：本地构建
+
+如果你想自己构建（改了代码、或想用最新源码）：
+
 ### 1. 准备配置文件
 
 ```bash
@@ -234,7 +262,21 @@ nohup python3 webhook_server.py > webhook.log 2>&1 &
 | `webhook.toml` | CD2 侧 webhook 配置模板（由脚本生成） |
 | `Dockerfile` | Docker 镜像构建文件 |
 | `docker-compose.yml` | Docker Compose 部署配置 |
+| `.github/workflows/docker-publish.yml` | GitHub Actions：自动构建并推送镜像到 Docker Hub |
 | `watch.sh` | 备选方案：inotify 监听本地挂载点（非会员可用） |
+
+## 发布镜像到 Docker Hub（开发者）
+
+项目已配置 GitHub Actions 自动构建推送。如果你 fork 后想发布自己的镜像：
+
+1. **Docker Hub 准备**：注册账号，创建 Access Token（Account Settings → Security → New Access Token，权限选 Read & Write）
+2. **GitHub 配置 Secrets**（仓库 Settings → Secrets and variables → Actions）：
+   - `DOCKERHUB_USERNAME`：你的 Docker Hub 用户名
+   - `DOCKERHUB_TOKEN`：刚创建的 Access Token（**不是登录密码**）
+3. **触发构建**：push 到 main 分支、打 `v*` 标签、或在 Actions 页面手动运行 workflow
+4. 构建完成后，镜像发布到 `<你的用户名>/fnos-media-auto-ingest:latest`
+
+> 镜像自动构建 `linux/amd64` + `linux/arm64` 双架构。
 
 ## 备选方案：inotify 监听（非 CD2 会员）
 

@@ -464,6 +464,9 @@ class ScanDebouncer:
         self._pending_dirs = {}       # guid -> set(dir)
 
     def bump(self, guid, dir_path=None):
+        if not guid:
+            # 没有 guid 的刷新毫无意义，还会让 scan 接口返回 Invalid Params
+            return
         with self._lock:
             self._pending_guids.add(guid)
             if dir_path:
@@ -486,6 +489,9 @@ class ScanDebouncer:
 
 
 def trigger_refresh(guid, dir_list=None):
+    if not guid:
+        log("⚠️ 刷新被跳过：媒体库 guid 为空")
+        return
     if dir_list:
         log(f"定向刷新媒体库 {guid}，目录：{dir_list}")
     else:
@@ -573,7 +579,10 @@ class WebhookHandler(BaseHTTPRequestHandler):
             if m is None:
                 log(f"事件 [{action}] {target} 不在监控范围内，忽略")
                 continue
-            log(f"CD2 文件事件 [{action}] {target} → 媒体库 {m.get('name', m.get('guid'))}")
+            if not m.get("guid") and not ensure_guid(m):
+                log(f"⚠️ 映射项 {m.get('prefix')} 没有可用 guid，跳过刷新：{target}")
+                continue
+            log(f"CD2 文件事件 [{action}] {target} → 媒体库 {m.get('name') or m.get('guid')}")
             # 精确到文件夹：把云端路径映射成飞牛本地路径
             #   - 目录事件：直接用目录本身
             #   - 文件事件：取其父目录（dir_list 需要的是目录）
@@ -593,6 +602,32 @@ class WebhookHandler(BaseHTTPRequestHandler):
         pass
 
 
+def _match_library_for_item(item, libs):
+    """在 mdb/list 结果里，为一条映射项找到对应的媒体库。
+
+    先用 dir 按目录匹配（相等/包含关系都算），失败再按 prefix 最后一段
+    去匹配媒体库名称（如前缀 .../国漫 → 库名「国漫」）。
+    """
+    def norm(p):
+        return (p or "").strip().rstrip("/")
+
+    target = norm(item.get("dir", ""))
+    if target:
+        for lib in libs:
+            for d in lib.get("dir_list", []):
+                dn = norm(d)
+                if not dn:
+                    continue
+                if dn == target or dn.startswith(target + "/") or target.startswith(dn + "/"):
+                    return lib
+    seg = norm(item.get("prefix", "")).split("/")[-1]
+    if seg:
+        for lib in libs:
+            if norm(lib.get("name", "")) == seg:
+                return lib
+    return None
+
+
 def resolve_mdb_guids():
     """自动补全 MDB_MAP 里缺失的 guid。
 
@@ -605,7 +640,7 @@ def resolve_mdb_guids():
     log(f"检测到 {len(need)} 个未填 guid 的媒体库映射，尝试自动匹配...")
     client = get_client()
     if not client.token:
-        log("⚠️ 未登录，无法自动匹配 guid，请手动填写")
+        log("⚠️ 未登录，无法自动匹配 guid，请手动填写（或查看启动时的登录失败原因）")
         return False
     resp = client._request("GET", MDB_LIST_PATH)
     libs = (resp or {}).get("data") or []
@@ -613,32 +648,51 @@ def resolve_mdb_guids():
         log(f"⚠️ 获取媒体库列表失败：{resp}，请手动填写 guid")
         return False
 
-    def norm(p):
-        return (p or "").strip().rstrip("/")
-
     for item in need:
-        target = norm(item.get("dir", ""))
-        if not target:
+        if not item.get("dir"):
             log(f"⚠️ 映射项缺少 dir，无法自动匹配：{item}")
             continue
-        found = None
-        for lib in libs:
-            for d in lib.get("dir_list", []):
-                dn = norm(d)
-                if not dn:
-                    continue
-                # 相等，或互为包含（应对子目录/父目录关系）
-                if dn == target or dn.startswith(target + "/") or target.startswith(dn + "/"):
-                    found = lib
-                    break
-            if found:
-                break
+        found = _match_library_for_item(item, libs)
         if found:
             item["guid"] = found.get("guid")
+            item["name"] = found.get("name")
             log(f"  ✅ {item.get('prefix')} → {found.get('name')} ({found.get('guid')})")
         else:
-            log(f"  ⚠️ 无法匹配（dir={target}），请检查 dir 是否与飞牛媒体库目录一致")
+            log(f"  ⚠️ 无法匹配（dir={item.get('dir')}），请检查 dir 是否与飞牛媒体库目录一致")
     return True
+
+
+_resolve_lock = threading.Lock()
+
+
+def ensure_guid(item) -> bool:
+    """事件到达时，若映射项还没有 guid，惰性再解析一次。
+
+    应对「启动那一刻飞牛没登录成功/媒体库列表没拉到」导致 guid 永久为空的场景。
+    返回 True 表示该项现在有可用的 guid。
+    """
+    if item.get("guid"):
+        return True
+    with _resolve_lock:
+        if item.get("guid"):
+            return True
+        client = get_client()
+        if not client.token and not client.login():
+            log("⚠️ 惰性解析 guid 失败：飞牛影视未登录")
+            return False
+        resp = client._request("GET", MDB_LIST_PATH)
+        libs = (resp or {}).get("data") or []
+        if not libs:
+            log(f"⚠️ 惰性解析 guid 失败：mdb/list 返回 {resp}")
+            return False
+        found = _match_library_for_item(item, libs)
+        if found and found.get("guid"):
+            item["guid"] = found.get("guid")
+            item["name"] = found.get("name")
+            log(f"  ✅ 惰性匹配媒体库：{item.get('prefix')} → {found.get('name')} ({found.get('guid')})")
+            return True
+        log(f"  ⚠️ 惰性解析 guid 仍未匹配：{item.get('prefix')} (dir={item.get('dir')})")
+        return False
 
 
 def main():

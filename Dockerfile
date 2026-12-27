@@ -1,6 +1,12 @@
 # 飞牛影视自动入库服务 —— 镜像构建文件
 # 基于官方 alpine，仅装 python3（脚本只用标准库，无需 pip 装包）
-FROM alpine:3.20
+#
+# 基础镜像地址可通过 build arg 覆盖：
+#   - 默认 alpine:3.20（Docker Hub / GitHub Actions 云构建用）
+#   - 国内/飞牛上的 Docker 若默认源拉不动（docker.fnnas.com 对 library/* 返回 401），
+#     可在 .env 里设 BASE_IMAGE=docker.m.daocloud.io/library/alpine:3.20
+ARG BASE_IMAGE=alpine:3.20
+FROM ${BASE_IMAGE}
 
 # 设置时区（日志时间准确）
 ENV TZ=Asia/Shanghai

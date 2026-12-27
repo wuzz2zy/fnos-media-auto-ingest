@@ -141,6 +141,12 @@ CD2 文件事件 [create] /你的网盘/电影/xxx → 媒体库 xxx
 | `DEBOUNCE_SEC` | - | 去抖时间，默认 30 秒 |
 | `VERBOSE` | - | 日志开关，默认 true |
 | `MDB_MAP` | - | 用 JSON 覆盖媒体库映射（留空则用脚本内置默认值） |
+| `CD2_API_HOST` | - | CD2 地址（开启「外部整理 CD2 刷新」时必填） |
+| `CD2_API_PORT` | - | CD2 gRPC-Web 端口（默认 19798） |
+| `CD2_API_TOKEN` | - | CD2 API 令牌（CD2 网页「API 令牌」页创建） |
+| `CD2_REFRESH_TRIGGERS` | - | 触发 CD2 刷新的 delete 事件前缀（临时目录） |
+| `CD2_REFRESH_TARGETS` | - | 刷新目标（云端路径，逗号分隔）；留空自动从媒体库推导 |
+| `CD2_REFRESH_DEBOUNCE_SEC` | - | CD2 刷新去抖时间，默认 15 秒 |
 
 > **关于 `WEBHOOK_BASE_URL`**：必须填「运行本服务的机器」的局域网 IP，不能用外网域名——因为 CD2 推送到的是内网机器。
 
@@ -222,9 +228,40 @@ nohup python3 webhook_server.py > webhook.log 2>&1 &
 | `create` 目录 | ✅ 刷新目录本身 | 复制/移动整个文件夹进库 |
 | `rename` 文件 | ✅ 刷新目标父目录 | 移动文件 |
 | `rename` 目录 | ✅ 刷新目标目录 | 移动整个文件夹 |
-| `delete` | ❌ 忽略 | 删除不需要入库 |
+| `delete` | ↪️ 触发 CD2 刷新（配置了 `CD2_REFRESH_TRIGGERS` 时） | 临时目录的文件被移走 = 整理完成，刷新整理后目录 |
 
 所有事件先经过「媒体库映射」过滤，只处理命中 `prefix` 的事件，其余网盘变动（如临时目录）自动忽略。
+
+## 外部整理 CD2 看不到？用 CD2 刷新兜底
+
+CD2 官方机制：**在网盘自己的 App / 网页（网盘服务端）做的上传、删除、改名，CloudDrive2 是看不到的，不会产生任何事件**。所以如果你的整理流程是「下载到临时目录 → 网盘服务端整理到媒体库目录」，整理后的新增事件 CD2 不会推，服务收不到。
+
+开启 **CD2 刷新** 功能后可自动兜底：
+
+```
+临时目录 ns 出现 delete 事件（文件被整理走）
+      │  （这是 CD2 能感知的，因为下载经过 CD2 挂载点）
+      ▼
+webhook_server.py（去抖后）
+      │  调 CD2 gRPC-Web GetSubFiles(forceRefresh=True)
+      ▼
+CD2 刷新「整理后目录」→ 发现新文件 → 推 webhook → 正常入库
+```
+
+### 配置（`.env`）
+
+```env
+CD2_API_HOST=192.168.1.100       # CD2 地址
+CD2_API_PORT=19798               # CD2 gRPC-Web 端口（默认 19798）
+CD2_API_TOKEN=你的CD2 API令牌     # CD2 网页「API 令牌」页创建（权限给「文件读取」）
+CD2_REFRESH_TRIGGERS=/115/临时目录  # 触发刷新的 delete 事件前缀（临时目录）
+CD2_REFRESH_TARGETS=             # 刷新目标（云端路径，逗号分隔）；留空则自动从媒体库目录推导
+CD2_REFRESH_DEBOUNCE_SEC=15      # 刷新去抖时间（秒）
+```
+
+- **刷新目标**：留空时自动从飞牛媒体库的登记目录推导（覆盖电影/电视剧各子目录等所有 CD2 目录），推荐留空
+- 纯标准库实现（手写 protobuf + gRPC-Web），**无需 grpcio 依赖**
+- 前提：CD2 已开启「目录缓存持久化」（CD2 设置 → 系统 → 目录缓存），这样刷新时才能比对出差异
 
 ## 常见问题
 
@@ -235,6 +272,7 @@ nohup python3 webhook_server.py > webhook.log 2>&1 &
 | 飞牛影视不入库 | 媒体库 `guid` 或 `dir` 填错 | 重新查 `mdb/list` 核对 |
 | 网盘风控（429） | 访问太频繁 | CD2 里把 115 的 `MaxQueriesPerSecond` 设为 0.9 |
 | 扫描慢 | 目录缓存时间太大 | CD2 系统设置里调小目录缓存时间（建议 60 秒，别设 0） |
+| 只有临时目录有事件，整理后目录没事件 | 外部整理（115 自身）CD2 看不到 | 开启 CD2 刷新功能（见上节） |
 
 ## 注意事项
 

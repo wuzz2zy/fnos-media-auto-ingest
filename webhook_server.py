@@ -23,7 +23,9 @@
 import hashlib
 import json
 import random
+import re
 import ssl
+import struct
 import threading
 import time
 import urllib.request
@@ -78,6 +80,23 @@ DEBOUNCE_SEC = int(cfg("DEBOUNCE_SEC", "30"))
 
 # 日志级别
 VERBOSE = cfg("VERBOSE", "true").lower() in ("true", "1", "yes")
+
+# ---- CD2 API（gRPC-Web，用于「临时目录 delete → 刷新整理后的目录」） ----
+# 背景：在 115 自己的 App/网页（网盘服务端）做的「整理」操作，CD2 感知不到，
+#   不会推 webhook（官方机制：CD2 只感知经过它自己的操作）。
+#   解决：临时目录有 delete（说明文件被整理走了）时，主动调 CD2 的
+#   GetSubFiles(forceRefresh=True) 刷新「整理后目录」，CD2 就会重新感知变化并推事件。
+# 留空 CD2_API_HOST 则关闭该功能。
+CD2_API_HOST = cfg("CD2_API_HOST", "")            # CD2 地址（IP/域名，如 192.168.1.100）
+CD2_API_PORT = int(cfg("CD2_API_PORT", "19798"))  # CD2 gRPC-Web 端口（默认 19798）
+CD2_API_TOKEN = cfg("CD2_API_TOKEN", "")          # CD2 API 令牌（CD2 网页「API 令牌」页创建）
+# 触发刷新的 delete 事件路径前缀（临时目录，逗号分隔）。例：/115/media/临时下载
+CD2_REFRESH_TRIGGERS = cfg("CD2_REFRESH_TRIGGERS", "")
+# 刷新目标（CD2 云端路径，逗号分隔）。留空则自动从媒体库目录推导（推荐）
+CD2_REFRESH_TARGETS = cfg("CD2_REFRESH_TARGETS", "")
+# CD2 刷新去抖时间（秒）：等整理动作和 CD2 状态稳定
+CD2_REFRESH_DEBOUNCE_SEC = int(cfg("CD2_REFRESH_DEBOUNCE_SEC", "15"))
+
 
 # ---- 媒体库映射（重要！） ----
 # 格式：每项包含
@@ -169,6 +188,158 @@ def cloud_to_local(cloud_path: str, item: dict):
         suffix = p[len(prefix):]  # 形如 /港台电影/xxx
         return local_dir + suffix
     return local_dir
+
+
+def local_to_cloud(local_path: str):
+    """本地路径 → CD2 云端路径（用 MDB_MAP 的 dir→prefix 反推）。
+
+    例：本地 /vol1/1000/电视剧/国产剧 → 云端 /你的网盘/电视剧/国产剧
+    """
+    p = normalize_path(local_path)
+    best = None
+    for item in MDB_MAP:
+        d = normalize_path(item.get("dir", ""))
+        prefix = normalize_path(item.get("prefix", ""))
+        if not d or not prefix:
+            continue
+        if p == d or p.startswith(d + "/"):
+            if best is None or len(d) > len(normalize_path(best.get("dir", ""))):
+                best = item
+    if best is None:
+        return None
+    d = normalize_path(best.get("dir", ""))
+    prefix = normalize_path(best.get("prefix", ""))
+    return prefix + p[len(d):] if p != d else prefix
+
+
+def path_in_prefixes(path: str, prefixes: str) -> bool:
+    """路径是否命中前缀列表（逗号分隔）"""
+    if not prefixes:
+        return False
+    p = normalize_path(path)
+    for prefix in prefixes.split(","):
+        pref = normalize_path(prefix)
+        if pref and (p == pref or p.startswith(pref + "/")):
+            return True
+    return False
+
+
+# ---------------- CD2 gRPC-Web 刷新（纯标准库，手写 protobuf） ----------------
+# gRPC-Web 帧：1 字节标志 + 4 字节大端长度 + protobuf 消息体
+# ListSubFileRequest: field1=path(string) field2=forceRefresh(bool)
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _enc_string(field: int, s: str) -> bytes:
+    b = s.encode("utf-8")
+    return _varint((field << 3) | 2) + _varint(len(b)) + b
+
+
+def _enc_bool(field: int, v: bool) -> bytes:
+    return _varint((field << 3) | 0) + (b"\x01" if v else b"\x00")
+
+
+def cd2_refresh_dir(cloud_path: str) -> bool:
+    """调用 CD2 gRPC-Web 的 GetSubFiles(forceRefresh=True) 刷新目录。
+
+    返回 True 表示刷新请求成功（grpc-status:0）。
+    """
+    if not CD2_API_HOST or not CD2_API_TOKEN:
+        return False
+    payload = _enc_string(1, cloud_path) + _enc_bool(2, True)
+    frame = b"\x00" + struct.pack(">I", len(payload)) + payload
+    url = f"http://{CD2_API_HOST}:{CD2_API_PORT}/clouddrive.CloudDriveFileSrv/GetSubFiles"
+    req = urllib.request.Request(url, data=frame, method="POST")
+    req.add_header("Content-Type", "application/grpc-web+proto")
+    req.add_header("x-grpc-web", "1")
+    req.add_header("authorization", "Bearer " + CD2_API_TOKEN)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = resp.read()
+    except urllib.error.HTTPError as e:
+        log(f"CD2 刷新失败 HTTP {e.code}：{cloud_path}")
+        return False
+    except Exception as e:
+        log(f"CD2 刷新请求失败：{cloud_path}（{e}）")
+        return False
+    # 响应尾部 trailer 含 grpc-status
+    m = re.search(rb"grpc-status:(\d+)", body[-300:])
+    if m and m.group(1) != b"0":
+        log(f"CD2 刷新返回 grpc-status={m.group(1).decode()}：{cloud_path}")
+        return False
+    return True
+
+
+def build_cd2_refresh_targets():
+    """构造 CD2 刷新目标（云端路径列表）。
+
+    优先用 CD2_REFRESH_TARGETS 配置；留空则从飞牛媒体库的 dir_list 自动推导
+    （用 MDB_MAP 的 dir→prefix 反推）。这样能覆盖所有登记的子目录。
+    """
+    if CD2_REFRESH_TARGETS:
+        return [t.strip() for t in CD2_REFRESH_TARGETS.split(",") if t.strip()]
+    targets = set()
+    try:
+        client = get_client()
+        resp = client._request("GET", MDB_LIST_PATH)
+        libs = (resp or {}).get("data") or []
+        for lib in libs:
+            for d in lib.get("dir_list", []):
+                cloud = local_to_cloud(d)
+                if cloud:
+                    targets.add(cloud)
+    except Exception as e:
+        log(f"推导 CD2 刷新目标失败：{e}")
+    return sorted(targets)
+
+
+_cd2_targets = None
+_cd2_targets_lock = threading.Lock()
+
+
+def trigger_cd2_refresh():
+    """执行 CD2 刷新（由去抖器调用）"""
+    global _cd2_targets
+    if _cd2_targets is None:
+        with _cd2_targets_lock:
+            if _cd2_targets is None:
+                _cd2_targets = build_cd2_refresh_targets()
+    if not _cd2_targets:
+        log("CD2 刷新：没有可刷新的目标目录（请检查 CD2_API_* 配置或媒体库目录）")
+        return
+    log(f"CD2 刷新：开始刷新 {len(_cd2_targets)} 个目录")
+    ok = 0
+    for t in _cd2_targets:
+        if cd2_refresh_dir(t):
+            ok += 1
+    log(f"CD2 刷新完成：{ok}/{len(_cd2_targets)} 成功")
+
+
+class Cd2RefreshDebouncer:
+    """CD2 刷新去抖器：合并短时间内的多次 delete 事件，只刷新一次"""
+
+    def __init__(self, debounce_sec):
+        self.debounce_sec = debounce_sec
+        self._timer = None
+        self._lock = threading.Lock()
+
+    def bump(self):
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer = threading.Timer(self.debounce_sec, trigger_cd2_refresh)
+            self._timer.daemon = True
+            self._timer.start()
 
 
 class FnosClient:
@@ -326,6 +497,7 @@ def trigger_refresh(guid, dir_list=None):
 
 class WebhookHandler(BaseHTTPRequestHandler):
     debouncer = None
+    cd2_debouncer = None
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -353,6 +525,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 data = []
 
         events = []
+        delete_hits = 0
         for item in data:
             if not isinstance(item, dict):
                 continue
@@ -363,16 +536,32 @@ class WebhookHandler(BaseHTTPRequestHandler):
             src = item.get("source_file", "")
             dst = item.get("destination_file", "")
 
+            # delete 事件：若命中「临时目录」前缀，说明文件被整理移走（外部整理 CD2 看不到），
+            # 触发 CD2 刷新「整理后目录」，让 CD2 重新感知变化并推送事件。
+            if action == "delete":
+                if CD2_REFRESH_TRIGGERS and path_in_prefixes(src, CD2_REFRESH_TRIGGERS):
+                    delete_hits += 1
+                continue
+
             if action not in ("create", "rename"):
                 continue
             # 说明：create 和 rename 事件（无论文件还是目录）都要处理。
             #   - create 目录 = 复制/移动整个文件夹进库（目录里有完整内容），需要刷新
             #   - rename 目录 = 移动文件夹入库，需要刷新
             #   - create/rename 文件 = 新增/移动单个文件，需要刷新
-            # delete 事件已在上面被 action 过滤忽略（删除不需要入库）。
+            # delete 事件已在上面处理（只用于触发 CD2 刷新，不直接入库）。
 
             target = dst if (action == "rename" and dst) else src
             events.append((action, target, is_dir))
+
+        # delete 命中临时目录 → 触发 CD2 刷新（去抖，等整理动作稳定）
+        if delete_hits:
+            if CD2_API_HOST and CD2_API_TOKEN:
+                log(f"检测到 {delete_hits} 个临时目录删除事件 → {CD2_REFRESH_DEBOUNCE_SEC}s 后刷新 CD2 目录")
+                if WebhookHandler.cd2_debouncer is not None:
+                    WebhookHandler.cd2_debouncer.bump()
+            else:
+                log(f"检测到 {delete_hits} 个临时目录删除事件，但未配置 CD2_API_*，跳过 CD2 刷新")
 
         if not events:
             log(f"无有效文件事件，忽略。原始 data={data}")
@@ -454,6 +643,7 @@ def resolve_mdb_guids():
 
 def main():
     WebhookHandler.debouncer = ScanDebouncer(DEBOUNCE_SEC)
+    WebhookHandler.cd2_debouncer = Cd2RefreshDebouncer(CD2_REFRESH_DEBOUNCE_SEC)
 
     if FNOS_USERNAME and FNOS_PASSWORD and not MANUAL_TOKEN:
         get_client()
@@ -466,6 +656,17 @@ def main():
     log(f"已加载 {len(MDB_MAP)} 个媒体库映射：")
     for m in MDB_MAP:
         log(f"  {m.get('prefix')} → guid={m.get('guid') or '未填'}")
+
+    # CD2 刷新功能状态
+    if CD2_API_HOST and CD2_API_TOKEN and CD2_REFRESH_TRIGGERS:
+        global _cd2_targets
+        _cd2_targets = build_cd2_refresh_targets()
+        log(f"CD2 刷新已启用：{CD2_API_HOST}:{CD2_API_PORT}，触发前缀 {CD2_REFRESH_TRIGGERS}")
+        log(f"  CD2 刷新目标 {len(_cd2_targets)} 个：")
+        for t in _cd2_targets:
+            log(f"    {t}")
+    else:
+        log("CD2 刷新未启用（需配置 CD2_API_HOST / CD2_API_TOKEN / CD2_REFRESH_TRIGGERS）")
 
     server = HTTPServer(("0.0.0.0", LISTEN_PORT), WebhookHandler)
     log(f"CD2 webhook 接收服务已启动，监听 0.0.0.0:{LISTEN_PORT}")

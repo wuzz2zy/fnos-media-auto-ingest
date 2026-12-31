@@ -249,14 +249,78 @@ def _enc_bool(field: int, v: bool) -> bytes:
     return _varint((field << 3) | 0) + (b"\x01" if v else b"\x00")
 
 
-def cd2_refresh_dir(cloud_path: str) -> bool:
-    """调用 CD2 gRPC-Web 的 GetSubFiles(forceRefresh=True) 刷新目录。
+def _read_varint(buf, i):
+    shift = 0
+    val = 0
+    while True:
+        b = buf[i]
+        i += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+    return val, i
 
-    返回 True 表示刷新请求成功（grpc-status:0）。
+
+def _pb_fields(buf):
+    """极简 protobuf 字段遍历（只解析我们需要的 wire type）"""
+    i = 0
+    n = len(buf)
+    while i < n:
+        key, i = _read_varint(buf, i)
+        field = key >> 3
+        wt = key & 7
+        if wt == 0:
+            val, i = _read_varint(buf, i)
+        elif wt == 2:
+            ln, i = _read_varint(buf, i)
+            val = buf[i:i + ln]
+            i += ln
+        elif wt == 5:
+            val = buf[i:i + 4]
+            i += 4
+        elif wt == 1:
+            val = buf[i:i + 8]
+            i += 8
+        else:
+            break
+        yield field, wt, val
+
+
+def _parse_subfiles_reply(body):
+    """解析 GetSubFiles 的 gRPC-Web 响应，返回 [(name, is_dir)]"""
+    out = []
+    i = 0
+    while i + 5 <= len(body):
+        flag = body[i]
+        ln = struct.unpack(">I", body[i + 1:i + 5])[0]
+        payload = body[i + 5:i + 5 + ln]
+        i += 5 + ln
+        if flag != 0:       # trailer 帧
+            continue
+        for field, wt, val in _pb_fields(payload):
+            if field == 1 and wt == 2:      # SubFilesReply.subFiles = CloudDriveFile
+                name = ""
+                is_dir = None
+                for f2, w2, v2 in _pb_fields(val):
+                    if f2 == 2 and w2 == 2:         # name
+                        name = v2.decode("utf-8", "ignore")
+                    elif f2 == 30 and w2 == 0:      # isDirectory
+                        is_dir = bool(v2)
+                out.append((name, bool(is_dir)))
+    return out
+
+
+def cd2_subfiles(cloud_path: str, force_refresh: bool = False):
+    """调 CD2 GetSubFiles 列目录（force_refresh=True 时强制回源刷新）。
+
+    返回 [(name, is_dir)]；失败返回 None。
+    说明：force_refresh=True 时 CD2 会把云端列表和本地缓存比对，
+    有差异会触发变更通知（webhook），这正是我们刷新的目的。
     """
     if not CD2_API_HOST or not CD2_API_TOKEN:
-        return False
-    payload = _enc_string(1, cloud_path) + _enc_bool(2, True)
+        return None
+    payload = _enc_string(1, cloud_path) + _enc_bool(2, force_refresh)
     frame = b"\x00" + struct.pack(">I", len(payload)) + payload
     url = f"http://{CD2_API_HOST}:{CD2_API_PORT}/clouddrive.CloudDriveFileSrv/GetSubFiles"
     req = urllib.request.Request(url, data=frame, method="POST")
@@ -267,17 +331,21 @@ def cd2_refresh_dir(cloud_path: str) -> bool:
         with urllib.request.urlopen(req, timeout=30) as resp:
             body = resp.read()
     except urllib.error.HTTPError as e:
-        log(f"CD2 刷新失败 HTTP {e.code}：{cloud_path}")
-        return False
+        log(f"CD2 请求失败 HTTP {e.code}：{cloud_path}")
+        return None
     except Exception as e:
-        log(f"CD2 刷新请求失败：{cloud_path}（{e}）")
-        return False
-    # 响应尾部 trailer 含 grpc-status
+        log(f"CD2 请求失败：{cloud_path}（{e}）")
+        return None
     m = re.search(rb"grpc-status:(\d+)", body[-300:])
     if m and m.group(1) != b"0":
-        log(f"CD2 刷新返回 grpc-status={m.group(1).decode()}：{cloud_path}")
-        return False
-    return True
+        log(f"CD2 返回 grpc-status={m.group(1).decode()}：{cloud_path}")
+        return None
+    return _parse_subfiles_reply(body)
+
+
+def cd2_refresh_dir(cloud_path: str) -> bool:
+    """刷新单个目录（GetSubFiles forceRefresh=True），返回是否成功。"""
+    return cd2_subfiles(cloud_path, force_refresh=True) is not None
 
 
 def build_cd2_refresh_targets():
@@ -307,22 +375,108 @@ _cd2_targets = None
 _cd2_targets_lock = threading.Lock()
 
 
-def trigger_cd2_refresh():
-    """执行 CD2 刷新（由去抖器调用）"""
+def _get_cd2_targets():
     global _cd2_targets
     if _cd2_targets is None:
         with _cd2_targets_lock:
             if _cd2_targets is None:
                 _cd2_targets = build_cd2_refresh_targets()
-    if not _cd2_targets:
+    return _cd2_targets or []
+
+
+def _derive_refresh_hints(paths):
+    """从临时目录被删文件的路径，推断它整理后落在哪个剧集/影片文件夹。
+
+    返回 (tokens, names)：
+      tokens —— tmdbid 片段（如 tmdbid-226045），最可靠
+      names  —— 去掉年份/集数/扩展名后的片名（如 完美世界），子串匹配兜底
+    """
+    tokens, names = set(), set()
+    prefixes = [normalize_path(x) for x in CD2_REFRESH_TRIGGERS.split(",") if x.strip()]
+    for raw in paths:
+        p = normalize_path(raw)
+        for mm in re.finditer(r"tmdbid-\d+", p):
+            tokens.add(mm.group(0))
+        rel = p
+        for pref in prefixes:
+            if pref and p.startswith(pref + "/"):
+                rel = p[len(pref) + 1:]
+                break
+        if "/" in rel:
+            seg = rel.split("/")[0]
+        else:
+            seg = rel.split("/")[-1]
+            # 文件名：去扩展名后再截断
+            if "." in seg:
+                seg = seg.rsplit(".", 1)[0]
+        s = re.sub(r"\{[^}]*\}", "", seg)              # 去 {tmdbid-xxx}
+        s = re.sub(r"\((19|20)\d{2}\)", "", s)         # 去 (2021)
+        parts = s.split(".")
+        keep = []
+        for part in parts:
+            if re.fullmatch(r"(19|20)\d{2}", part) or re.match(r"(?i)s\d+(e\d+)?$", part):
+                break
+            keep.append(part)
+        nm = " ".join(keep).strip(" ._-")
+        if len(nm) >= 2:
+            names.add(nm)
+    return tokens, names
+
+
+def cd2_deep_refresh(paths):
+    """按片名/tmdbid 往深层刷新：剧集目录 + 它下面的 Season 子目录。
+
+    背景：只刷新媒体库根目录时，CD2 只能发现一级目录变化（新剧集文件夹）。
+    已存在剧集新增单集发生在「剧集/Season N/」这一层，必须逐层 forceRefresh，
+    CD2 才能比对出差异并推送 webhook。
+    """
+    if not CD2_API_HOST or not CD2_API_TOKEN or not paths:
+        return
+    tokens, names = _derive_refresh_hints(paths)
+    if not tokens and not names:
+        return
+    log(f"CD2 深度刷新：线索 tmdbid={sorted(tokens) or '-'} 片名={sorted(names) or '-'}")
+    hit_series = []
+    for t in _get_cd2_targets():
+        children = cd2_subfiles(t, force_refresh=False)
+        if not children:
+            continue
+        for name, is_dir in children:
+            if not is_dir or not name:
+                continue
+            matched = any(tok in name for tok in tokens) or any(nm in name for nm in names)
+            if matched:
+                hit_series.append(t.rstrip("/") + "/" + name)
+    if not hit_series:
+        log("CD2 深度刷新：未找到对应剧集文件夹（新剧由一级刷新处理）")
+        return
+    for sp in hit_series:
+        subs = cd2_subfiles(sp, force_refresh=True) or []
+        seasons = [s for s in subs if s[1] and s[0]]
+        for sname, _ in seasons:
+            cd2_subfiles(sp + "/" + sname, force_refresh=True)
+        log(f"  CD2 深度刷新：{sp}（{len(seasons)} 个子目录）")
+    log(f"CD2 深度刷新完成：{len(hit_series)} 个剧集")
+
+
+def trigger_cd2_refresh(paths=None):
+    """执行 CD2 刷新（由去抖器调用）
+
+    先刷新媒体库根目录（发现新剧集/新影片），再按临时目录删除的文件名
+    做深度刷新（发现已有剧集的新增单集）。
+    """
+    targets = _get_cd2_targets()
+    if not targets:
         log("CD2 刷新：没有可刷新的目标目录（请检查 CD2_API_* 配置或媒体库目录）")
         return
-    log(f"CD2 刷新：开始刷新 {len(_cd2_targets)} 个目录")
+    log(f"CD2 刷新：开始刷新 {len(targets)} 个目录")
     ok = 0
-    for t in _cd2_targets:
+    for t in targets:
         if cd2_refresh_dir(t):
             ok += 1
-    log(f"CD2 刷新完成：{ok}/{len(_cd2_targets)} 成功")
+    log(f"CD2 刷新完成：{ok}/{len(targets)} 成功")
+    if paths:
+        cd2_deep_refresh(paths)
 
 
 class Cd2RefreshDebouncer:
@@ -332,14 +486,25 @@ class Cd2RefreshDebouncer:
         self.debounce_sec = debounce_sec
         self._timer = None
         self._lock = threading.Lock()
+        self._pending_paths = set()   # 待深度刷新用的「被删文件路径」线索
 
-    def bump(self):
+    def bump(self, paths=None):
         with self._lock:
+            if paths:
+                if isinstance(paths, str):
+                    paths = [paths]
+                self._pending_paths.update(paths)
             if self._timer is not None:
                 self._timer.cancel()
-            self._timer = threading.Timer(self.debounce_sec, trigger_cd2_refresh)
+            self._timer = threading.Timer(self.debounce_sec, self._fire)
             self._timer.daemon = True
             self._timer.start()
+
+    def _fire(self):
+        with self._lock:
+            paths = sorted(self._pending_paths)
+            self._pending_paths.clear()
+        trigger_cd2_refresh(paths)
 
 
 class FnosClient:
@@ -532,6 +697,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
         events = []
         delete_hits = 0
+        delete_paths = []
         for item in data:
             if not isinstance(item, dict):
                 continue
@@ -547,6 +713,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
             if action == "delete":
                 if CD2_REFRESH_TRIGGERS and path_in_prefixes(src, CD2_REFRESH_TRIGGERS):
                     delete_hits += 1
+                    delete_paths.append(src)
                 continue
 
             if action not in ("create", "rename"):
@@ -565,7 +732,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
             if CD2_API_HOST and CD2_API_TOKEN:
                 log(f"检测到 {delete_hits} 个临时目录删除事件 → {CD2_REFRESH_DEBOUNCE_SEC}s 后刷新 CD2 目录")
                 if WebhookHandler.cd2_debouncer is not None:
-                    WebhookHandler.cd2_debouncer.bump()
+                    WebhookHandler.cd2_debouncer.bump(delete_paths)
             else:
                 log(f"检测到 {delete_hits} 个临时目录删除事件，但未配置 CD2_API_*，跳过 CD2 刷新")
 
